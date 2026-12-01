@@ -46,14 +46,14 @@ python3 <SKILL_DIR>/scripts/bipo_timesheet.py --detail <RECORD_ID>
 
 ---
 
-## 日常在 Claude Code 中使用
+## 日常在 Agent 中使用
 
-直接把每天或本周的工作内容发给 Claude Code，例如：
+直接把每天或本周的工作内容发给 Agent，例如：
 
 - 「帮我把今天的工作填到 BIPO 工时单：排查并修复 XX 接口超时问题」
 - 「把这一周的工作填到 BIPO 工时单（附上每天任务）」
 - 「查一下我 2026-11 的 BIPO 工时单状态」
 
-Claude Code 会自动按每天工作内容匹配 `Category` / `Subcategory`，调用脚本保存到草稿并回传 `RecordID`；你打开 HRMS `Attendance -> Timesheet Record` 核对无误后手动提交即可。
+Agent 会自动按每天工作内容匹配 `Category` / `Subcategory`，调用脚本保存到草稿并回传 `RecordID`；你打开 HRMS `Attendance -> Timesheet Record` 核对无误后手动提交即可。
 
 *(注：如需删除已保存的 `Pending Submission` 草稿，请在 HRMS 网页端 `Timesheet Record` 里点编辑 → `Delete`。)*
