@@ -9,21 +9,23 @@ Fill and save BIPO HRMS timesheets (`https://ap23.bipocloud.com/TTN/EMP/SSApp`) 
 
 ## 1. Locate the Script & Check Credentials
 
-Locate `scripts/bipo_timesheet.py` inside this skill directory (typically `~/.claude/skills/bipo-timesheet/scripts/bipo_timesheet.py` or `.claude/skills/bipo-timesheet/scripts/bipo_timesheet.py`).
+Locate `scripts/bipo_timesheet.py` inside the **same directory as this `SKILL.md`** (e.g. `.agents/skills/bipo-timesheet/scripts/bipo_timesheet.py`, `skills/bipo-timesheet/scripts/bipo_timesheet.py`, or `~/.claude/skills/bipo-timesheet/scripts/bipo_timesheet.py`). Let `<SCRIPT>` denote that path below.
 
 Before running live commands, check whether `~/.config/bipo-timesheet/config.json` (or `~/.bipo-hrms.json`) exists or `BIPO_LOGIN_ID` + `BIPO_PASSWORD` are set:
-- If **not configured**, ask the user to run this one-time setup command in their terminal (and never store credentials in any Git repository):
+- **Sandbox note**: Running live commands reads `~/.config/bipo-timesheet/config.json` and connects to `https://ap23.bipocloud.com`. If a sandboxed tool run fails with `Permission denied reading BIPO config` (do **not** ask the user to re-run `--init`), run outside the sandbox or ask the user to grant permission.
+- If **genuinely not configured**, ask the user to run this one-time setup command in their terminal (and never store credentials in any Git repository):
   ```bash
-  python3 ~/.claude/skills/bipo-timesheet/scripts/bipo_timesheet.py --init
+  python3 <SCRIPT> --init
   ```
+  *(Optional: pass `--employee-code <CODE>` during `--init` to let `--list` and `--detail` skip fetching the full Timesheet HTML page.)*
 
 ## 2. Standard Workflow (Plan Locally, Then Fast-Fill)
 
-1. **Plan locally first**: From the user's daily/weekly task list, decide every day's `category`, `subcategory`, and `description` before invoking the script.
-2. **Optional check**: Run `--list YYYY-MM` to inspect existing timesheet records so you don't duplicate dates already covered.
-3. **Save draft**: Pipe a JSON array into `--save-draft -` (supports single-day, full-week, or cross-month batches; automatically groups by `YYYY-MM`, saves via `TimesheetAddSave`, and verifies `Pending Submission` + reopened rows):
+1. **Plan locally first**: From the user's daily/weekly task list, decide every day's `category`, `subcategory`, and `description` before invoking the script. Note that BIPO expects **at most one entry per date** (`DD/MM/YYYY`); merge multiple tasks on the same day into one description.
+2. **Optional check**: Run `--list YYYY-MM` to inspect existing timesheet records (and `--detail <RECORD_ID>` to inspect daily rows of a specific record) so you don't duplicate dates already covered.
+3. **Save draft**: Pipe a JSON array into `--save-draft -` (supports single-day, full-week, or cross-month batches; automatically groups by `YYYY-MM`, uses `curl --http2 --compressed` when available, saves via `TimesheetAddSave`, and verifies `Pending Submission` + reopened rows across pages):
    ```bash
-   python3 ~/.claude/skills/bipo-timesheet/scripts/bipo_timesheet.py --save-draft - <<'EOF'
+   python3 <SCRIPT> --save-draft - <<'EOF'
    [
      {
        "date": "30/11/2026",
@@ -35,7 +37,7 @@ Before running live commands, check whether `~/.config/bipo-timesheet/config.jso
    EOF
    ```
    - Required fields per item: `date` (`DD/MM/YYYY`), `category`, `subcategory`, `description`.
-   - Optional overrides (default to user's config): `project` (`DK Bank Core Banking`), `start_time` (`09:00`), `end_time` (`18:00`), `hours` (`9`), `billable` (`Billable`), `location` (`Remote`).
+   - Optional overrides (default to user's config): `project` (`DK Bank Core Banking`), `start_time` (`09:00`), `end_time` (`18:00`), `hours` (`9`; auto-calculated from `start_time` and `end_time` if either is overridden without an explicit `hours`), `billable` (`Billable`), `location` (`Remote`).
    - Use `--dry-run` to validate JSON and enum names locally before saving.
 4. **Report**: Summarize the saved `new_record_id`, `status` (`Pending Submission`), and filled rows, and remind the user to review and manually click **Submit** in HRMS.
 

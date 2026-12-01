@@ -11,17 +11,25 @@ Safety: Only saves drafts via TimesheetAddSave; NEVER calls any Submit endpoint.
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime
 import getpass
+import gzip
 import html as html_lib
+import http.client
 import http.cookiejar
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -101,24 +109,40 @@ BILLABLE_CODES: Dict[str, str] = {"Non-Billable": "0", "Billable": "1"}
 LOCATION_CODES: Dict[str, str] = {"Office": "1", "Remote": "2", "Client Site": "3"}
 
 
-def resolve_config_path() -> Optional[Path]:
-    """Return the first existing config file path, if any."""
+def resolve_config_path() -> Tuple[Optional[Path], Optional[Path]]:
+    """Return (resolved_config_path, permission_blocked_path)."""
     env_path = os.environ.get("BIPO_CONFIG", "").strip()
-    if env_path:
-        p = Path(env_path).expanduser()
-        return p if p.is_file() else None
-    for candidate in (DEFAULT_CONFIG_PATH, FALLBACK_CONFIG_PATH):
-        if candidate.is_file():
-            return candidate
-    return None
+    candidates = [Path(env_path).expanduser()] if env_path else [DEFAULT_CONFIG_PATH, FALLBACK_CONFIG_PATH]
+    blocked_path: Optional[Path] = None
+
+    for candidate in candidates:
+        try:
+            # 显式调用 stat 以便区分沙箱权限拒绝与文件不存在
+            if candidate.is_file():
+                return candidate, None
+        except PermissionError:
+            if blocked_path is None:
+                blocked_path = candidate
+        except OSError:
+            continue
+    return None, blocked_path
 
 
 def load_settings(require_credentials: bool = True) -> Dict[str, str]:
     """Load settings from config JSON overlaid by environment variables."""
     cfg: Dict[str, Any] = {}
-    cfg_path = resolve_config_path()
+    cfg_path, blocked_path = resolve_config_path()
     if cfg_path:
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except PermissionError as exc:
+            blocked_path = cfg_path
+            if require_credentials:
+                raise RuntimeError(
+                    f"Permission denied reading BIPO config at {cfg_path} "
+                    "(likely running inside a restricted sandbox). "
+                    "Run outside the sandbox or set BIPO_LOGIN_ID and BIPO_PASSWORD."
+                ) from exc
 
     def pick(env_key: str, cfg_key: str, default: str = "") -> str:
         val = os.environ.get(env_key)
@@ -143,6 +167,12 @@ def load_settings(require_credentials: bool = True) -> Dict[str, str]:
     }
 
     if require_credentials and (not settings["login_id"] or not settings["password"]):
+        if blocked_path is not None:
+            raise RuntimeError(
+                f"Permission denied reading BIPO config at {blocked_path} "
+                "(likely running inside a restricted sandbox). "
+                "Run outside the sandbox or set BIPO_LOGIN_ID and BIPO_PASSWORD."
+            )
         raise RuntimeError(
             "Missing BIPO credentials. Run `python3 bipo_timesheet.py --init` "
             "to create ~/.config/bipo-timesheet/config.json, or set BIPO_LOGIN_ID and BIPO_PASSWORD."
@@ -158,6 +188,7 @@ def run_init(args: argparse.Namespace) -> None:
     if not login_id or not password:
         raise SystemExit("Error: login_id and password are required.")
 
+    employee_code = (getattr(args, "employee_code", None) or "").strip()
     project = (args.project or "").strip() or "DK Bank Core Banking"
     location = (args.location or "").strip() or "Remote"
     billable = (args.billable or "").strip() or "Billable"
@@ -165,7 +196,7 @@ def run_init(args: argparse.Namespace) -> None:
     end_time = (args.end_time or "").strip() or "18:00"
     hours = (args.hours or "").strip() or "9"
 
-    payload = {
+    payload: Dict[str, str] = {
         "base_url": DEFAULT_BASE_URL,
         "login_id": login_id,
         "password": password,
@@ -176,6 +207,9 @@ def run_init(args: argparse.Namespace) -> None:
         "end_time": end_time,
         "hours": hours,
     }
+    if employee_code:
+        payload["employee_code"] = employee_code
+
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.chmod(target, 0o600)
@@ -188,6 +222,7 @@ def run_init(args: argparse.Namespace) -> None:
                 "config_path": str(target),
                 "permissions": "0600",
                 "login_id": masked,
+                "employee_code": employee_code,
                 "defaults": {
                     "project": project,
                     "billable": billable,
@@ -228,6 +263,22 @@ def dx_unwrap_result(resp_text: str) -> Tuple[bool, str]:
     return True, resp_text
 
 
+def _calc_hours_str(start_time: str, end_time: str) -> Optional[str]:
+    """Calculate duration in hours from HH:MM start/end strings."""
+    try:
+        t_start = datetime.datetime.strptime(start_time, "%H:%M")
+        t_end = datetime.datetime.strptime(end_time, "%H:%M")
+    except ValueError:
+        return None
+    diff_minutes = int((t_end - t_start).total_seconds() // 60)
+    if diff_minutes <= 0:
+        return None
+    hours_val = diff_minutes / 60.0
+    if hours_val.is_integer():
+        return str(int(hours_val))
+    return f"{hours_val:.2f}".rstrip("0").rstrip(".")
+
+
 def normalize_and_group_entries(
     raw_entries: List[Dict[str, Any]],
     defaults: Dict[str, str],
@@ -261,9 +312,20 @@ def normalize_and_group_entries(
         subcategory = str(item["subcategory"]).strip()
         billable = str(item.get("billable") or defaults["billable"]).strip()
         location = str(item.get("location") or defaults["location"]).strip()
-        start_time = str(item.get("start_time") or defaults["start_time"]).strip()
-        end_time = str(item.get("end_time") or defaults["end_time"]).strip()
-        hours = str(item.get("hours") or defaults["hours"]).strip()
+        raw_start = str(item.get("start_time") or "").strip()
+        raw_end = str(item.get("end_time") or "").strip()
+        raw_hours = str(item.get("hours") or "").strip()
+
+        start_time = raw_start or defaults["start_time"]
+        end_time = raw_end or defaults["end_time"]
+        if raw_hours:
+            hours = raw_hours
+        elif raw_start or raw_end:
+            # 仅覆盖起止时间但未显式传 hours 时，按起止时间自动推算工时
+            hours = _calc_hours_str(start_time, end_time) or defaults["hours"]
+        else:
+            hours = defaults["hours"]
+
         description = str(item["description"]).strip()
 
         for name, table, label in [
@@ -297,6 +359,13 @@ def normalize_and_group_entries(
 class BipoClient:
     """HTTP client for BIPO HRMS timesheet operations."""
 
+    RETRYABLE_CURL_CODES = {18, 28, 35, 52, 55, 56, 92}
+    RETRYABLE_HTTP_STATUSES = {502, 503, 504}
+    USER_AGENT = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+
     def __init__(self, settings: Dict[str, str]) -> None:
         self.settings = settings
         self.base_url = settings["base_url"]
@@ -306,35 +375,166 @@ class BipoClient:
         self.subcategory_codes = dict(SUBCATEGORY_CODES)
         self.billable_codes = dict(BILLABLE_CODES)
         self.location_codes = dict(LOCATION_CODES)
+        self._cached_ts_html: Optional[str] = None
 
-        self.cj = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
-        self.opener.addheaders = [
-            (
-                "User-Agent",
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            )
+        backend_pref = os.environ.get("BIPO_HTTP_BACKEND", "").strip().lower()
+        self._curl_bin = None if backend_pref == "urllib" else shutil.which("curl")
+        self._cookie_file: Optional[str] = None
+
+        if self._curl_bin:
+            fd, cookie_path = tempfile.mkstemp(prefix="bipo_cookies_", suffix=".txt")
+            os.close(fd)
+            os.chmod(cookie_path, 0o600)
+            self._cookie_file = cookie_path
+            atexit.register(self.close)
+        else:
+            self.cj = http.cookiejar.CookieJar()
+            self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
+            self.opener.addheaders = [
+                ("User-Agent", self.USER_AGENT),
+                ("Accept-Encoding", "gzip, deflate"),
+            ]
+
+    def close(self) -> None:
+        """Remove temporary cookie jar file if created."""
+        if self._cookie_file:
+            try:
+                os.unlink(self._cookie_file)
+            except OSError:
+                pass
+            self._cookie_file = None
+
+    @staticmethod
+    def _decode_urllib_body(raw: bytes, content_encoding: str) -> str:
+        enc = (content_encoding or "").lower()
+        if "gzip" in enc:
+            raw = gzip.decompress(raw)
+        elif "deflate" in enc:
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+        return raw.decode("utf-8", "replace")
+
+    def _request_via_curl(
+        self,
+        method: str,
+        path: str,
+        data: Optional[Dict[str, Any]],
+        timeout: int,
+    ) -> str:
+        assert self._curl_bin and self._cookie_file
+        url = self.base_url + path
+        marker = "\n__BIPO_HTTP_STATUS__:"
+        cmd = [
+            self._curl_bin,
+            "-sS",
+            "--http2",
+            "--compressed",
+            "-A",
+            self.USER_AGENT,
+            "-b",
+            self._cookie_file,
+            "-c",
+            self._cookie_file,
+            "--max-time",
+            str(timeout),
+            "-w",
+            marker + "%{http_code}",
         ]
+        stdin_body: Optional[str] = None
+        if method == "POST":
+            cmd += [
+                "-X",
+                "POST",
+                "-H",
+                "X-Requested-With: XMLHttpRequest",
+                "-H",
+                "Content-Type: application/x-www-form-urlencoded; charset=UTF-8",
+                "--data-binary",
+                "@-",
+            ]
+            # 通过标准输入传递表单，避免凭据出现在进程命令行中
+            stdin_body = urllib.parse.urlencode(data or {})
+        cmd.append(url)
+
+        last_err: Optional[Exception] = None
+        for attempt in range(1, 4):
+            res = subprocess.run(cmd, input=stdin_body, text=True, capture_output=True)
+            if res.returncode == 0:
+                body, _, status_str = res.stdout.rpartition(marker)
+                status_code = int(status_str.strip()) if status_str.strip().isdigit() else 0
+                if status_code in self.RETRYABLE_HTTP_STATUSES and attempt < 3:
+                    last_err = RuntimeError(f"HTTP {status_code} from {method} {path}")
+                    time.sleep(float(attempt))
+                    continue
+                if status_code >= 400 or status_code == 0:
+                    raise RuntimeError(f"HTTP {status_code} from {method} {path}: {body[:300]}")
+                return body
+
+            last_err = RuntimeError(
+                f"curl {method} {path} failed (exit={res.returncode}): {res.stderr.strip()}"
+            )
+            if res.returncode not in self.RETRYABLE_CURL_CODES or attempt == 3:
+                raise last_err
+            time.sleep(float(attempt))
+        raise last_err or RuntimeError(f"curl {method} {path} failed")
+
+    def _request_via_urllib(
+        self,
+        method: str,
+        path: str,
+        data: Optional[Dict[str, Any]],
+        timeout: int,
+    ) -> str:
+        url = self.base_url + path
+        last_err: Optional[Exception] = None
+        for attempt in range(1, 4):
+            try:
+                if method == "POST":
+                    encoded = urllib.parse.urlencode(data or {}).encode("utf-8")
+                    req: Any = urllib.request.Request(
+                        url,
+                        data=encoded,
+                        headers={
+                            "X-Requested-With": "XMLHttpRequest",
+                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                        },
+                    )
+                else:
+                    req = url
+                with self.opener.open(req, timeout=timeout) as r:
+                    return self._decode_urllib_body(r.read(), r.headers.get("Content-Encoding", ""))
+            except (
+                http.client.IncompleteRead,
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+            ) as exc:
+                last_err = exc
+                if attempt == 3:
+                    raise
+                time.sleep(float(attempt))
+        raise last_err or RuntimeError(f"urllib {method} {path} failed")
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        data: Optional[Dict[str, Any]] = None,
+        timeout: int = 30,
+    ) -> str:
+        if self._curl_bin:
+            return self._request_via_curl(method, path, data, timeout)
+        return self._request_via_urllib(method, path, data, timeout)
 
     def get(self, path: str, timeout: int = 30) -> str:
-        with self.opener.open(self.base_url + path, timeout=timeout) as r:
-            return r.read().decode("utf-8", "replace")
+        return self._request("GET", path, None, timeout)
 
     def post(self, path: str, data: Optional[Dict[str, Any]] = None, timeout: int = 30) -> str:
-        encoded = urllib.parse.urlencode(data or {}).encode("utf-8")
-        req = urllib.request.Request(
-            self.base_url + path,
-            data=encoded,
-            headers={
-                "X-Requested-With": "XMLHttpRequest",
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            },
-        )
-        with self.opener.open(req, timeout=timeout) as r:
-            return r.read().decode("utf-8", "replace")
+        return self._request("POST", path, data or {}, timeout)
 
-    def login(self) -> None:
+    def login(self, load_options: bool = True) -> None:
         self.get("/TTN/Login")
         resp = self.post(
             "/TTN/Login/SignIn",
@@ -354,20 +554,21 @@ class BipoClient:
         if not obj.get("ok"):
             raise RuntimeError(f"Login failed: {obj}")
 
-        # Fetch Timesheet page once to auto-detect EmployeeCode and merge live dropdown options
-        ts_html = self.post("/TTN/EMP/SSAttendance/Timesheet", {})
-        if not self.employee_code:
-            emp_m = re.search(
-                r'<input[^>]*name="EmployeeCode"[^>]*value="([^"]+)"'
-                r'|<input[^>]*id="EmployeeCode_I"[^>]*value="([^"]+)"',
-                ts_html,
-            )
-            if emp_m:
-                self.employee_code = (emp_m.group(1) or emp_m.group(2) or "").strip()
-        if not self.employee_code:
-            raise RuntimeError("Could not auto-detect EmployeeCode after login; set BIPO_EMPLOYEE_CODE explicitly.")
-
-        self._merge_live_dropdowns(ts_html)
+        # 仅在缺少工号或需要下拉枚举/RequestID 时才拉取 Timesheet 主页，减少冗余大页面请求
+        if not self.employee_code or load_options:
+            ts_html = self.post("/TTN/EMP/SSAttendance/Timesheet", {})
+            self._cached_ts_html = ts_html
+            if not self.employee_code:
+                emp_m = re.search(
+                    r'<input[^>]*name="EmployeeCode"[^>]*value="([^"]+)"'
+                    r'|<input[^>]*id="EmployeeCode_I"[^>]*value="([^"]+)"',
+                    ts_html,
+                )
+                if emp_m:
+                    self.employee_code = (emp_m.group(1) or emp_m.group(2) or "").strip()
+            if not self.employee_code:
+                raise RuntimeError("Could not auto-detect EmployeeCode after login; set BIPO_EMPLOYEE_CODE explicitly.")
+            self._merge_live_dropdowns(ts_html)
 
     def _merge_live_dropdowns(self, ts_html: str) -> None:
         col_map = [
@@ -468,9 +669,171 @@ class BipoClient:
             "rows": rows,
         }
 
+    def _goto_detail_page(
+        self,
+        grid: Dict[str, Any],
+        request_id: str,
+        period: str,
+        target_page: int,
+        record_id: str = "",
+    ) -> Dict[str, Any]:
+        kv = json.dumps(grid["keys"], separators=(",", ":"))
+        arg = dx_format_state([("KV", kv), ("GB", dx_ser_args(["GOTOPAGE", str(target_page)]))])
+        payload: Dict[str, Any] = {
+            "DXCallbackName": "gvTimesheetDetail",
+            "__DXCallbackArgument": arg,
+            "gvTimesheetDetail$CallbackState": grid["callback_state"],
+            "_employeeCode": self.employee_code,
+            "_currentRole": "SELF",
+            "_requestID": request_id,
+            "_period": period,
+            "_errorMessage": "",
+        }
+        if record_id:
+            payload["_recordID"] = record_id
+        det_html = self.post("/TTN/EMP/SSAttendance/TimesheetDetail", payload)
+        ok, info = dx_unwrap_result(det_html)
+        if not ok:
+            raise RuntimeError(f"GOTOPAGE {target_page} failed: {info}")
+        return self._parse_detail_grid(det_html)
+
+    def _find_row_for_date(
+        self,
+        grid: Dict[str, Any],
+        request_id: str,
+        period: str,
+        date_str: str,
+        record_id: str = "",
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        row = next((r for r in grid["rows"] if len(r["cells"]) > 1 and r["cells"][1] == date_str), None)
+        if row:
+            return grid, row
+
+        # 先按每页 10 行的常规分布尝试直达页码，未命中时再顺序兜底扫描
+        estimated_page = max(0, (int(date_str.split("/")[0]) - 1) // 10)
+        tried_pages = set()
+        seen_key_sigs = {tuple(grid["keys"])}
+
+        grid = self._goto_detail_page(grid, request_id, period, estimated_page, record_id=record_id)
+        tried_pages.add(estimated_page)
+        row = next((r for r in grid["rows"] if len(r["cells"]) > 1 and r["cells"][1] == date_str), None)
+        if row:
+            return grid, row
+        if grid["keys"]:
+            seen_key_sigs.add(tuple(grid["keys"]))
+
+        for page in range(0, 10):
+            if page in tried_pages:
+                continue
+            next_grid = self._goto_detail_page(grid, request_id, period, page, record_id=record_id)
+            if not next_grid["rows"]:
+                break
+            sig = tuple(next_grid["keys"])
+            if sig and sig in seen_key_sigs:
+                continue
+            if sig:
+                seen_key_sigs.add(sig)
+            grid = next_grid
+            row = next((r for r in grid["rows"] if len(r["cells"]) > 1 and r["cells"][1] == date_str), None)
+            if row:
+                return grid, row
+
+        raise RuntimeError(f"Date {date_str} not found on detail grid (last_page_rows={len(grid['rows'])})")
+
+    @staticmethod
+    def _format_detail_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        cells = row.get("cells", [])
+        def cell(i: int) -> str:
+            return cells[i] if i < len(cells) else ""
+
+        return {
+            "index": row.get("index"),
+            "record_id": row.get("record_id", ""),
+            "date": cell(1),
+            "project": cell(2),
+            "category": cell(3),
+            "subcategory": cell(4),
+            "start_time": cell(5),
+            "end_time": cell(7),
+            "hours": cell(9),
+            "description": cell(10),
+            "billable": cell(11),
+            "location": cell(12),
+        }
+
+    def get_record_detail(self, record_id: str) -> Dict[str, Any]:
+        """Read-only fetch of all detail rows for a saved or approved timesheet record."""
+        # 先拿到有效的 RequestID，再通过 TimesheetDetail 接口拉取指定 _recordID 的明细行
+        ts_html = self._cached_ts_html or self.post(
+            "/TTN/EMP/SSAttendance/Timesheet", {"_recordID": record_id, "_role": "SELF"}
+        )
+        self._cached_ts_html = None
+        req_m = re.search(
+            r'id="RequestID_I"[^>]*value="([^"]+)"|<input[^>]*name="RequestID"[^>]*value="([^"]+)"',
+            ts_html,
+        )
+        request_id = (req_m.group(1) or req_m.group(2) or "").strip() if req_m else ""
+
+        det_html = self.post(
+            "/TTN/EMP/SSAttendance/TimesheetDetail",
+            {
+                "_employeeCode": self.employee_code,
+                "_currentRole": "SELF",
+                "_requestID": request_id,
+                "_period": "",
+                "_errorMessage": "",
+                "_recordID": record_id,
+            },
+        )
+        grid = self._parse_detail_grid(det_html)
+        all_rows: List[Dict[str, Any]] = []
+        seen_ids = set()
+        seen_sigs = set()
+
+        def collect(g: Dict[str, Any]) -> None:
+            for r in g["rows"]:
+                key = r["record_id"] or (r["cells"][1] if len(r["cells"]) > 1 else str(r["index"]))
+                if key not in seen_ids:
+                    seen_ids.add(key)
+                    all_rows.append(self._format_detail_row(r))
+
+        collect(grid)
+        if grid["keys"]:
+            seen_sigs.add(tuple(grid["keys"]))
+
+        period = ""
+        if all_rows and all_rows[0]["date"]:
+            try:
+                period = datetime.datetime.strptime(all_rows[0]["date"], "%d/%m/%Y").strftime("%Y-%m")
+            except ValueError:
+                period = ""
+
+        if request_id and grid["rows"]:
+            for page in range(1, 10):
+                next_grid = self._goto_detail_page(grid, request_id, period, page, record_id=record_id)
+                if not next_grid["rows"]:
+                    break
+                sig = tuple(next_grid["keys"])
+                if sig and sig in seen_sigs:
+                    break
+                if sig:
+                    seen_sigs.add(sig)
+                collect(next_grid)
+                grid = next_grid
+
+        return {
+            "record_id": record_id,
+            "period": period,
+            "rows": all_rows,
+        }
+
     def create_and_save_draft(self, period: str, entries: Dict[str, Dict[str, str]]) -> Dict[str, Any]:
-        # 1. Open Timesheet page to get initial RequestID
-        ts_html = self.post("/TTN/EMP/SSAttendance/Timesheet", {})
+        # 1. 优先复用 login() 缓存的 Timesheet 主页，避免重复拉取大页面
+        if self._cached_ts_html:
+            ts_html = self._cached_ts_html
+            self._cached_ts_html = None
+        else:
+            ts_html = self.post("/TTN/EMP/SSAttendance/Timesheet", {})
         req_m = re.search(r'id="RequestID_I"[^>]*value="([^"]+)"', ts_html)
         if not req_m:
             raise RuntimeError("Could not find RequestID on Timesheet page")
@@ -517,33 +880,7 @@ class BipoClient:
 
         # 5. Edit and save each target date row
         for date_str, entry in sorted(entries.items(), key=lambda kv: int(kv[0].split("/")[0])):
-            row = next((r for r in grid["rows"] if len(r["cells"]) > 1 and r["cells"][1] == date_str), None)
-            if not row:
-                target_page = (int(date_str.split("/")[0]) - 1) // 10
-                kv = json.dumps(grid["keys"], separators=(",", ":"))
-                arg = dx_format_state([("KV", kv), ("GB", dx_ser_args(["GOTOPAGE", str(target_page)]))])
-                det_html = self.post(
-                    "/TTN/EMP/SSAttendance/TimesheetDetail",
-                    {
-                        "DXCallbackName": "gvTimesheetDetail",
-                        "__DXCallbackArgument": arg,
-                        "gvTimesheetDetail$CallbackState": grid["callback_state"],
-                        "_employeeCode": self.employee_code,
-                        "_currentRole": "SELF",
-                        "_requestID": request_id,
-                        "_period": period,
-                        "_errorMessage": "",
-                    },
-                )
-                ok, info = dx_unwrap_result(det_html)
-                if not ok:
-                    raise RuntimeError(f"GOTOPAGE {target_page} failed: {info}")
-                grid = self._parse_detail_grid(det_html)
-                row = next((r for r in grid["rows"] if len(r["cells"]) > 1 and r["cells"][1] == date_str), None)
-                if not row:
-                    raise RuntimeError(
-                        f"Date {date_str} not found on detail grid page {target_page} (rows={len(grid['rows'])})"
-                    )
+            grid, row = self._find_row_for_date(grid, request_id, period, date_str)
 
             row_id = row["record_id"]
             kv = json.dumps(grid["keys"], separators=(",", ":"))
@@ -705,18 +1042,57 @@ class BipoClient:
             raise RuntimeError(f"Saved record verification failed: {saved_rec}")
 
         reopen_html = self.post("/TTN/EMP/SSAttendance/Timesheet", {"_recordID": new_record_id, "_role": "SELF"})
+        reopen_req_m = re.search(
+            r'id="RequestID_I"[^>]*value="([^"]+)"|<input[^>]*name="RequestID"[^>]*value="([^"]+)"',
+            reopen_html,
+        )
+        reopen_request_id = (
+            (reopen_req_m.group(1) or reopen_req_m.group(2) or "").strip() if reopen_req_m else request_id
+        )
         reopen_grid = self._parse_detail_grid(reopen_html)
-        reopen_dates = {r["cells"][1]: r["cells"] for r in reopen_grid["rows"] if len(r["cells"]) > 1}
-        for date_str in entries:
-            if date_str not in reopen_dates:
+        if not reopen_grid["rows"]:
+            reopen_det_html = self.post(
+                "/TTN/EMP/SSAttendance/TimesheetDetail",
+                {
+                    "_employeeCode": self.employee_code,
+                    "_currentRole": "SELF",
+                    "_requestID": reopen_request_id,
+                    "_period": period,
+                    "_errorMessage": "",
+                    "_recordID": new_record_id,
+                },
+            )
+            reopen_grid = self._parse_detail_grid(reopen_det_html)
+
+        verified_by_date: Dict[str, Dict[str, Any]] = {}
+        for r in reopen_grid["rows"]:
+            if len(r["cells"]) > 1 and r["cells"][1]:
+                verified_by_date[r["cells"][1]] = r
+
+        # 逐日跨页核对，修复第 11 号及之后日期不在第 0 页导致误报缺失的问题
+        for date_str in sorted(entries.keys(), key=lambda d: int(d.split("/")[0])):
+            if date_str in verified_by_date:
+                continue
+            reopen_grid, _ = self._find_row_for_date(
+                reopen_grid, reopen_request_id, period, date_str, record_id=new_record_id
+            )
+            for r in reopen_grid["rows"]:
+                if len(r["cells"]) > 1 and r["cells"][1]:
+                    verified_by_date[r["cells"][1]] = r
+            if date_str not in verified_by_date:
                 raise RuntimeError(f"Reopened record {new_record_id} missing date {date_str}")
+
+        verified_rows = [
+            verified_by_date[d]
+            for d in sorted(verified_by_date.keys(), key=lambda d: int(d.split("/")[0]))
+        ]
 
         return {
             "period": period,
             "new_record_id": new_record_id,
             "status": saved_rec["status"],
             "save_result": save_res,
-            "verified_rows": reopen_grid["rows"],
+            "verified_rows": verified_rows,
         }
 
 
@@ -725,6 +1101,7 @@ def main() -> None:
     parser.add_argument("--init", action="store_true", help="Configure local BIPO credentials & defaults (0600)")
     parser.add_argument("--login-id", help="BIPO Login ID for --init")
     parser.add_argument("--password", help="BIPO Password for --init (prompts securely if omitted)")
+    parser.add_argument("--employee-code", help="Optional EmployeeCode for --init (speeds up --list/--detail)")
     parser.add_argument("--project", help="Default Project/Client for --init")
     parser.add_argument("--billable", help="Default Billable/Non-Billable for --init")
     parser.add_argument("--location", help="Default Location for --init")
@@ -735,6 +1112,7 @@ def main() -> None:
 
     parser.add_argument("--options", action="store_true", help="Login and print live dropdown options & EmployeeCode")
     parser.add_argument("--list", metavar="YYYY-MM", help="List existing timesheet records for period")
+    parser.add_argument("--detail", metavar="RECORD_ID", help="Read detail rows for a specific timesheet RecordID")
     parser.add_argument(
         "--save-draft",
         metavar="PATH_OR_DASH",
@@ -747,7 +1125,7 @@ def main() -> None:
         run_init(args)
         return
 
-    if not any([args.options, args.list, args.save_draft]):
+    if not any([args.options, args.list, args.detail, args.save_draft]):
         parser.print_help()
         sys.exit(2)
 
@@ -780,6 +1158,8 @@ def main() -> None:
                                     "subcategory_code": SUBCATEGORY_CODES[e["subcategory"]],
                                     "billable_code": BILLABLE_CODES[e["billable"]],
                                     "location_code": LOCATION_CODES[e["location"]],
+                                    "start_time": e["start_time"],
+                                    "end_time": e["end_time"],
                                     "hours": e["hours"],
                                 }
                                 for d, e in entries.items()
@@ -795,79 +1175,103 @@ def main() -> None:
 
         settings = load_settings(require_credentials=True)
         client = BipoClient(settings)
-        client.login()
-        grouped = normalize_and_group_entries(
-            raw_entries,
-            settings,
-            client.project_codes,
-            client.category_codes,
-            client.subcategory_codes,
-            client.billable_codes,
-            client.location_codes,
-        )
-        results = [client.create_and_save_draft(period, entries) for period, entries in sorted(grouped.items())]
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "employee_code": client.employee_code,
-                    "elapsed_seconds": round(time.monotonic() - t0, 2),
-                    "results": results,
-                },
-                ensure_ascii=False,
-                indent=2,
+        try:
+            client.login(load_options=True)
+            grouped = normalize_and_group_entries(
+                raw_entries,
+                settings,
+                client.project_codes,
+                client.category_codes,
+                client.subcategory_codes,
+                client.billable_codes,
+                client.location_codes,
             )
-        )
+            results = [client.create_and_save_draft(period, entries) for period, entries in sorted(grouped.items())]
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "employee_code": client.employee_code,
+                        "elapsed_seconds": round(time.monotonic() - t0, 2),
+                        "results": results,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        finally:
+            client.close()
         return
 
     settings = load_settings(require_credentials=True)
     client = BipoClient(settings)
-    client.login()
+    try:
+        client.login(load_options=bool(args.options))
 
-    if args.options:
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "employee_code": client.employee_code,
-                    "elapsed_seconds": round(time.monotonic() - t0, 2),
-                    "defaults": {
-                        "project": settings["project"],
-                        "billable": settings["billable"],
-                        "location": settings["location"],
-                        "start_time": settings["start_time"],
-                        "end_time": settings["end_time"],
-                        "hours": settings["hours"],
+        if args.options:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "employee_code": client.employee_code,
+                        "elapsed_seconds": round(time.monotonic() - t0, 2),
+                        "defaults": {
+                            "project": settings["project"],
+                            "billable": settings["billable"],
+                            "location": settings["location"],
+                            "start_time": settings["start_time"],
+                            "end_time": settings["end_time"],
+                            "hours": settings["hours"],
+                        },
+                        "options": {
+                            "project": list(client.project_codes.keys()),
+                            "category": list(client.category_codes.keys()),
+                            "subcategory": list(client.subcategory_codes.keys()),
+                            "billable": list(client.billable_codes.keys()),
+                            "location": list(client.location_codes.keys()),
+                        },
                     },
-                    "options": {
-                        "project": list(client.project_codes.keys()),
-                        "category": list(client.category_codes.keys()),
-                        "subcategory": list(client.subcategory_codes.keys()),
-                        "billable": list(client.billable_codes.keys()),
-                        "location": list(client.location_codes.keys()),
-                    },
-                },
-                ensure_ascii=False,
-                indent=2,
+                    ensure_ascii=False,
+                    indent=2,
+                )
             )
-        )
-        return
+            return
 
-    if args.list:
-        res = client.list_records(args.list, args.list)
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "employee_code": client.employee_code,
-                    "period": args.list,
-                    "elapsed_seconds": round(time.monotonic() - t0, 2),
-                    "rows": res["rows"],
-                },
-                ensure_ascii=False,
-                indent=2,
+        if args.list:
+            res = client.list_records(args.list, args.list)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "employee_code": client.employee_code,
+                        "period": args.list,
+                        "elapsed_seconds": round(time.monotonic() - t0, 2),
+                        "rows": res["rows"],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
             )
-        )
+            return
+
+        if args.detail:
+            res = client.get_record_detail(args.detail)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "employee_code": client.employee_code,
+                        "record_id": res["record_id"],
+                        "period": res["period"],
+                        "elapsed_seconds": round(time.monotonic() - t0, 2),
+                        "rows": res["rows"],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+    finally:
+        client.close()
 
 
 if __name__ == "__main__":

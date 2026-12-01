@@ -675,22 +675,23 @@ class BipoClient:
         request_id: str,
         period: str,
         target_page: int,
+        record_id: str = "",
     ) -> Dict[str, Any]:
         kv = json.dumps(grid["keys"], separators=(",", ":"))
         arg = dx_format_state([("KV", kv), ("GB", dx_ser_args(["GOTOPAGE", str(target_page)]))])
-        det_html = self.post(
-            "/TTN/EMP/SSAttendance/TimesheetDetail",
-            {
-                "DXCallbackName": "gvTimesheetDetail",
-                "__DXCallbackArgument": arg,
-                "gvTimesheetDetail$CallbackState": grid["callback_state"],
-                "_employeeCode": self.employee_code,
-                "_currentRole": "SELF",
-                "_requestID": request_id,
-                "_period": period,
-                "_errorMessage": "",
-            },
-        )
+        payload: Dict[str, Any] = {
+            "DXCallbackName": "gvTimesheetDetail",
+            "__DXCallbackArgument": arg,
+            "gvTimesheetDetail$CallbackState": grid["callback_state"],
+            "_employeeCode": self.employee_code,
+            "_currentRole": "SELF",
+            "_requestID": request_id,
+            "_period": period,
+            "_errorMessage": "",
+        }
+        if record_id:
+            payload["_recordID"] = record_id
+        det_html = self.post("/TTN/EMP/SSAttendance/TimesheetDetail", payload)
         ok, info = dx_unwrap_result(det_html)
         if not ok:
             raise RuntimeError(f"GOTOPAGE {target_page} failed: {info}")
@@ -702,6 +703,7 @@ class BipoClient:
         request_id: str,
         period: str,
         date_str: str,
+        record_id: str = "",
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         row = next((r for r in grid["rows"] if len(r["cells"]) > 1 and r["cells"][1] == date_str), None)
         if row:
@@ -712,7 +714,7 @@ class BipoClient:
         tried_pages = set()
         seen_key_sigs = {tuple(grid["keys"])}
 
-        grid = self._goto_detail_page(grid, request_id, period, estimated_page)
+        grid = self._goto_detail_page(grid, request_id, period, estimated_page, record_id=record_id)
         tried_pages.add(estimated_page)
         row = next((r for r in grid["rows"] if len(r["cells"]) > 1 and r["cells"][1] == date_str), None)
         if row:
@@ -723,7 +725,7 @@ class BipoClient:
         for page in range(0, 10):
             if page in tried_pages:
                 continue
-            next_grid = self._goto_detail_page(grid, request_id, period, page)
+            next_grid = self._goto_detail_page(grid, request_id, period, page, record_id=record_id)
             if not next_grid["rows"]:
                 break
             sig = tuple(next_grid["keys"])
@@ -738,21 +740,52 @@ class BipoClient:
 
         raise RuntimeError(f"Date {date_str} not found on detail grid (last_page_rows={len(grid['rows'])})")
 
+    @staticmethod
+    def _format_detail_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        cells = row.get("cells", [])
+        def cell(i: int) -> str:
+            return cells[i] if i < len(cells) else ""
+
+        return {
+            "index": row.get("index"),
+            "record_id": row.get("record_id", ""),
+            "date": cell(1),
+            "project": cell(2),
+            "category": cell(3),
+            "subcategory": cell(4),
+            "start_time": cell(5),
+            "end_time": cell(7),
+            "hours": cell(9),
+            "description": cell(10),
+            "billable": cell(11),
+            "location": cell(12),
+        }
+
     def get_record_detail(self, record_id: str) -> Dict[str, Any]:
         """Read-only fetch of all detail rows for a saved or approved timesheet record."""
-        html_str = self.post("/TTN/EMP/SSAttendance/Timesheet", {"_recordID": record_id, "_role": "SELF"})
+        # 先拿到有效的 RequestID，再通过 TimesheetDetail 接口拉取指定 _recordID 的明细行
+        ts_html = self._cached_ts_html or self.post(
+            "/TTN/EMP/SSAttendance/Timesheet", {"_recordID": record_id, "_role": "SELF"}
+        )
+        self._cached_ts_html = None
         req_m = re.search(
             r'id="RequestID_I"[^>]*value="([^"]+)"|<input[^>]*name="RequestID"[^>]*value="([^"]+)"',
-            html_str,
-        )
-        per_m = re.search(
-            r'<input[^>]*name="Period"[^>]*value="([^"]+)"|id="Period_I"[^>]*value="([^"]+)"',
-            html_str,
+            ts_html,
         )
         request_id = (req_m.group(1) or req_m.group(2) or "").strip() if req_m else ""
-        period = (per_m.group(1) or per_m.group(2) or "").strip() if per_m else ""
 
-        grid = self._parse_detail_grid(html_str)
+        det_html = self.post(
+            "/TTN/EMP/SSAttendance/TimesheetDetail",
+            {
+                "_employeeCode": self.employee_code,
+                "_currentRole": "SELF",
+                "_requestID": request_id,
+                "_period": "",
+                "_errorMessage": "",
+                "_recordID": record_id,
+            },
+        )
+        grid = self._parse_detail_grid(det_html)
         all_rows: List[Dict[str, Any]] = []
         seen_ids = set()
         seen_sigs = set()
@@ -762,15 +795,22 @@ class BipoClient:
                 key = r["record_id"] or (r["cells"][1] if len(r["cells"]) > 1 else str(r["index"]))
                 if key not in seen_ids:
                     seen_ids.add(key)
-                    all_rows.append(r)
+                    all_rows.append(self._format_detail_row(r))
 
         collect(grid)
         if grid["keys"]:
             seen_sigs.add(tuple(grid["keys"]))
 
-        if request_id and period and grid["rows"]:
+        period = ""
+        if all_rows and all_rows[0]["date"]:
+            try:
+                period = datetime.datetime.strptime(all_rows[0]["date"], "%d/%m/%Y").strftime("%Y-%m")
+            except ValueError:
+                period = ""
+
+        if request_id and grid["rows"]:
             for page in range(1, 10):
-                next_grid = self._goto_detail_page(grid, request_id, period, page)
+                next_grid = self._goto_detail_page(grid, request_id, period, page, record_id=record_id)
                 if not next_grid["rows"]:
                     break
                 sig = tuple(next_grid["keys"])
@@ -1010,6 +1050,19 @@ class BipoClient:
             (reopen_req_m.group(1) or reopen_req_m.group(2) or "").strip() if reopen_req_m else request_id
         )
         reopen_grid = self._parse_detail_grid(reopen_html)
+        if not reopen_grid["rows"]:
+            reopen_det_html = self.post(
+                "/TTN/EMP/SSAttendance/TimesheetDetail",
+                {
+                    "_employeeCode": self.employee_code,
+                    "_currentRole": "SELF",
+                    "_requestID": reopen_request_id,
+                    "_period": period,
+                    "_errorMessage": "",
+                    "_recordID": new_record_id,
+                },
+            )
+            reopen_grid = self._parse_detail_grid(reopen_det_html)
 
         verified_by_date: Dict[str, Dict[str, Any]] = {}
         for r in reopen_grid["rows"]:
@@ -1020,7 +1073,9 @@ class BipoClient:
         for date_str in sorted(entries.keys(), key=lambda d: int(d.split("/")[0])):
             if date_str in verified_by_date:
                 continue
-            reopen_grid, _ = self._find_row_for_date(reopen_grid, reopen_request_id, period, date_str)
+            reopen_grid, _ = self._find_row_for_date(
+                reopen_grid, reopen_request_id, period, date_str, record_id=new_record_id
+            )
             for r in reopen_grid["rows"]:
                 if len(r["cells"]) > 1 and r["cells"][1]:
                     verified_by_date[r["cells"][1]] = r
