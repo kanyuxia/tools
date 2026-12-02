@@ -4,8 +4,18 @@
 
 ## 目录结构
 
-- `skills/`：Skills 源码目录。
-- `.agents/skills/`、`.claude/skills/`：本地 AI Agent（Antigravity、Claude Code 等）发现并加载技能的目录。
+- `skills/`：Skills 主源码目录（唯一纳入 Git 版本控制）。
+- `.agents/skills/`、`.claude/skills/`：本地 AI Agent（Antigravity、Claude Code 等）运行时发现并加载技能的目录（已在 `.gitignore` 中忽略，不提交到仓库，采用本地同步拷贝而非软链接）。
+
+## 首次拉取与本地同步
+
+克隆仓库后，如本地 Agent 需要加载技能，请手动复制 `skills/` 下的对应目录（不使用软链接，避免开发过程影响运行时版本）：
+
+```bash
+mkdir -p .agents/skills .claude/skills
+cp -R skills/bipo-timesheet .agents/skills/
+cp -R skills/bipo-timesheet .claude/skills/
+```
 
 ## Skills 列表
 

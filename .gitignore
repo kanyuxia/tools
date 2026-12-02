@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local AI agent runtime directories (synced locally from skills/, not tracked in Git)
+.agents/
+.claude/
